@@ -20,6 +20,13 @@ ifneq ($(HACKRF_LIBS),)
   LDFLAGS  += $(HACKRF_LIBS)
 endif
 
+# Optional USRP input backend (-U): compiled in when UHD is present
+UHD_LIBS := $(shell pkg-config --libs uhd 2>/dev/null)
+ifneq ($(UHD_LIBS),)
+  CXXFLAGS += -DHAVE_UHD $(shell pkg-config --cflags uhd 2>/dev/null)
+  LDFLAGS  += $(UHD_LIBS)
+endif
+
 TARGET = lora_rx
 TXGEN  = lora_tx_gen
 TX     = lora_tx

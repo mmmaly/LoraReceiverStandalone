@@ -2,7 +2,7 @@
 
 Standalone LoRa packet receiver in pure C/C++. No GNU Radio dependency.
 
-Connects directly to an RTL-SDR dongle or a HackRF (or replays a recorded IQ file) and implements the full LoRa PHY demodulation chain:
+Connects directly to an RTL-SDR dongle, a HackRF or a USRP (or replays a recorded IQ file) and implements the full LoRa PHY demodulation chain:
 
 - Anti-alias low-pass FIR before decimation (~5 dB sensitivity gain at 4x oversampling)
 - Preamble detection with CFO/STO estimation (Bernier + RCTSL algorithms)
@@ -19,6 +19,7 @@ Based on the DSP algorithms from [gr-lora_sdr](https://github.com/tapparelj/gr-l
 
 - `librtlsdr` — RTL-SDR driver library
 - A C++17 compiler (g++ or clang++)
+- Optional: `libhackrf` for the HackRF input (`-H`) and `lora_tx`, UHD for the USRP input (`-U`). The Makefile picks each up through `pkg-config` when it is installed and builds without it otherwise.
 - [KissFFT](https://github.com/mborgerding/kissfft) (included in source)
 
 ### Linux (Debian/Ubuntu)
@@ -70,6 +71,7 @@ make check      # builds the offline frame generator and runs end-to-end tests (
 | `-r <file>` | Replay IQ from file (rtl_sdr u8 format, `-` = stdin) instead of SDR; a `.C16` file is read as PortaPack/Mayhem int16 IQ, with tuner freq and sample rate defaulted from its `.TXT` sidecar | — |
 | `-d <n\|substr>` | Select the RTL-SDR when several are plugged in: a device index, or a case-insensitive substring of the device's "manufacturer product serial" USB strings (e.g. `-d 'Blog V4'`, `-d UHIDIR`) — cheap sticks all ship with serial 00000001, so the product name is usually the only distinguisher. Ambiguous or non-matching selectors fail with the device list printed. | 0 |
 | `-H <lna[,vga[,amp]]>` | Receive from a HackRF instead of an RTL-SDR (needs libhackrf at build time): LNA gain 0–40 dB, VGA gain 0–62 dB, RF amp 0/1. Sample rates below the HackRF's specified 2 MS/s minimum are auto-raised (or refused with explicit `-s`); `-p` is folded into the hardware tune frequency since libhackrf has no correction knob. In an urban 868 MHz band leave the amp **off**: measured here, `amp=1` overloaded the unfiltered front end and cost ~6 dB SNR and 4/5 of decoded packets. | 40,40,0 |
+| `-U <gain[,ant[,subdev]]>` | Receive from a USRP instead of an RTL-SDR (needs UHD at build time): gain in dB, then optionally the antenna port and the subdevice, both by UHD name - `-U 65,TX/RX,A:A` is the TRX1 port of a B210, `-U 65,RX2,A:B` its RX2 port. Left out, they stay at the device's defaults. Samples arrive as 16-bit IQ and skip the u8 path entirely. `-d` carries UHD device args here (`-d serial=31B92DD`). `-p` is folded into the tune frequency, but only when given: the `-3` default is an RTL-SDR crystal figure. `-D` must name a `.C16` file; it gets int16 IQ and a `.TXT` sidecar, so `-r file.C16` replays it with no further options. Not available with `-W`. A B210 clone that needs its own FPGA image is found through `UHD_IMAGES_DIR`, as for any UHD program. | — |
 | `-D <file>` | In `-W` mode this becomes a prefix: one file per tuner position (`<file>-<tuner_hz>.iq`), each with a printed ready-to-run replay command - a single file spanning retunes has no well-defined centre frequency and cannot be replayed. Otherwise: Dump raw IQ to file while receiving (replay later with `-r`) | — |
 
 ### Examples
@@ -93,6 +95,9 @@ make check      # builds the offline frame generator and runs end-to-end tests (
 # received simultaneously. The tuner auto-centers between the channels at 1 MS/s,
 # which also puts the RTL-SDR DC spike harmlessly between them.
 ./lora_rx -C 869432000,869618000 -S 7,8
+
+# The same two meshes on a USRP B210, antenna on the TRX1 port
+./lora_rx -U 65,TX/RX -C 869432000,869618000 -S 7,8
 ```
 
 `-S` and `-b` accept comma-separated lists; each channel gets a decoder for every SF x BW combination. In auto-scan mode they act as filters: `-A -S 9` scans only bandwidths at SF9; `-A -b 125000` scans only SFs at 125 kHz. `-A` combines with `-C` (all SF/BW on every channel).

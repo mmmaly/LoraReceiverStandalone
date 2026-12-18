@@ -32,6 +32,8 @@
 //                       of its "manufacturer product serial" USB strings (default 0)
 //     -H <lna[,vga[,amp]]>  Receive from a HackRF instead of an RTL-SDR
 //                       (LNA 0-40 dB, VGA 0-62 dB, amp 0/1; default 40,40,0)
+//     -U <gain[,ant[,subdev]]>  Receive from a USRP (UHD) instead of an RTL-SDR
+//                       (gain in dB; e.g. -U 65,TX/RX,A:A on a B210)
 
 #include <cstdio>
 #include <cstdlib>
@@ -57,6 +59,9 @@
 #include <rtl-sdr.h>
 #ifdef HAVE_HACKRF
 #include <libhackrf/hackrf.h>
+#endif
+#ifdef HAVE_UHD
+#include <uhd/usrp/multi_usrp.hpp>
 #endif
 
 extern "C" {
@@ -1890,7 +1895,14 @@ static void broadcast_u8(const unsigned char *buf, uint32_t len) {
 // PortaPack/Mayhem C16 capture: interleaved little-endian int16 I/Q. Values
 // go straight to float, so no rescaling is needed regardless of how little of
 // the int16 range the capture uses (the demod is scale-invariant).
+static FILE *g_dump_s16 = nullptr;   // -D while receiving from a USRP
+
 static void broadcast_s16(const int16_t *buf, size_t n_vals) {
+    if (g_dump_s16 && fwrite(buf, sizeof(int16_t), n_vals, g_dump_s16) != n_vals) {
+        fprintf(stderr, "Warning: IQ dump write failed (disk full?) - dump disabled, reception continues\n");
+        fclose(g_dump_s16);
+        g_dump_s16 = nullptr;
+    }
     size_t n = n_vals / 2;
     auto base = std::make_shared<std::vector<cx>>(n);
     {
@@ -2328,11 +2340,14 @@ int main(int argc, char *argv[]) {
     bool auto_mode = false, freq_given = false, samp_given = false;
     bool use_hackrf = false;
     long hrf_lna = 40, hrf_vga = 40, hrf_amp = 0;
+    bool use_usrp = false, ppm_given = false;
+    double usrp_gain = 0;
+    std::string usrp_ant, usrp_subdev;
     std::vector<long> sfs_cli, bws_cli, chans_cli, sweep_cli;
     size_t max_decoders = 0;   // 0 = auto (see -W handling)
     int opt;
 
-    while ((opt = getopt(argc, argv, "f:s:b:S:c:w:g:GTp:IL:r:D:AC:W:M:X:d:H:")) != -1) {
+    while ((opt = getopt(argc, argv, "f:s:b:S:c:w:g:GTp:IL:r:D:AC:W:M:X:d:H:U:")) != -1) {
         switch (opt) {
         case 'f': cfg.freq = (uint32_t)atol(optarg); freq_given = true; break;
         case 's': cfg.samp_rate = (uint32_t)atol(optarg); samp_given = true; break;
@@ -2343,7 +2358,7 @@ int main(int argc, char *argv[]) {
         case 'g': cfg.gain = atoi(optarg); break;
         case 'G': cfg.rtl_agc = true; break;
         case 'T': cfg.tuner_agc = true; break;
-        case 'p': cfg.ppm = atoi(optarg); break;
+        case 'p': cfg.ppm = atoi(optarg); ppm_given = true; break;
         case 'I': cfg.impl_head = true; break;
         case 'L': cfg.pay_len = (uint32_t)atoi(optarg); break;
         case 'r': iq_file = optarg; break;
@@ -2366,6 +2381,23 @@ int main(int argc, char *argv[]) {
             }
             break;
         }
+        case 'U': {
+            // gain[,antenna[,subdev]] - antenna and subdev are names, not
+            // numbers ("TX/RX", "A:B"), so this cannot go through parse_list
+            use_usrp = true;
+            std::string a(optarg);
+            size_t c1 = a.find(','), c2 = c1 == std::string::npos ? c1 : a.find(',', c1 + 1);
+            char *end;
+            usrp_gain = strtod(a.c_str(), &end);
+            if (end == a.c_str() || (*end != '\0' && *end != ',')) {
+                fprintf(stderr, "-U: expected gain[,antenna[,subdev]], e.g. -U 65,TX/RX,A:A\n");
+                return 1;
+            }
+            if (c1 != std::string::npos)
+                usrp_ant = a.substr(c1 + 1, c2 == std::string::npos ? c2 : c2 - c1 - 1);
+            if (c2 != std::string::npos) usrp_subdev = a.substr(c2 + 1);
+            break;
+        }
         default:
             fprintf(stderr, "Usage: %s [-f tuner_freq] [-s samp_rate] [-b bw[,bw..]] [-S sf[,sf..]] [-c cr]\n"
                             "          [-w sync_word_hex] [-g gain] [-G] [-p ppm] [-I] [-L pay_len] [-A]\n"
@@ -2375,6 +2407,11 @@ int main(int argc, char *argv[]) {
                             "  -H lna[,vga[,amp]] receives from a HackRF instead of an RTL-SDR:\n"
                             "     LNA gain 0-40 dB, VGA gain 0-62 dB, amp 0/1 (default 40,40,0);\n"
                             "     min samp_rate 2 MS/s (auto-raised), -p folded into the tune freq\n"
+                            "  -U gain[,antenna[,subdev]] receives from a USRP (UHD) instead of an\n"
+                            "     RTL-SDR: gain in dB, e.g. -U 65,TX/RX,A:A on a B210 (antenna and\n"
+                            "     subdev default to the device's own); -d passes UHD device args\n"
+                            "     (e.g. -d serial=31B92DD); -p applies only when given; -D needs a\n"
+                            "     .C16 file name and writes int16 IQ plus a sidecar\n"
                             "  -G enables the RTL2832 internal digital AGC\n"
                             "  -T enables the R820T analog tuner AGC (overrides -g)\n"
                             "  -W f_lo,f_hi[,dwell_s] sweeps the band in retuned chunks, running the full\n"
@@ -2396,6 +2433,19 @@ int main(int argc, char *argv[]) {
     // before any derived configuration is computed
     if (iq_file && is_c16_file(iq_file))
         load_c16_sidecar(iq_file, cfg, freq_given, samp_given);
+
+    if (use_usrp && use_hackrf) {
+        fprintf(stderr, "-U and -H both select the receiver; give only one\n");
+        return 1;
+    }
+    // The dump format is rtl_sdr u8. Squeezing a 12-bit USRP stream into it
+    // would need a gain guess and would throw away the reason for using the
+    // USRP, so a USRP dump is int16 in the C16 layout -r already replays.
+    if (use_usrp && !iq_file && dump_file && !is_c16_file(dump_file)) {
+        fprintf(stderr, "-U: -D writes int16 IQ, so the dump file must be named *.C16\n"
+                        "(it gets a .TXT sidecar and replays with a bare -r <file>.C16)\n");
+        return 1;
+    }
 
     if (cfg.deep_level > 0 && !iq_file) {
         fprintf(stderr, "-X is an offline mode: it needs -r <file> (it re-decodes each failed\n"
@@ -2420,8 +2470,9 @@ int main(int argc, char *argv[]) {
 
     // Sweep mode: hardware retuning + software fan-out, then exit
     if (!sweep_cli.empty()) {
-        if (use_hackrf) {
-            fprintf(stderr, "-W sweep drives the RTL-SDR tuner directly; -H is not supported there\n");
+        if (use_hackrf || use_usrp) {
+            fprintf(stderr, "-W sweep drives the RTL-SDR tuner directly; -%c is not supported there\n",
+                    use_usrp ? 'U' : 'H');
             return 1;
         }
         if (sweep_cli.size() < 2) {
@@ -2599,7 +2650,20 @@ int main(int argc, char *argv[]) {
     fprintf(stderr, "  Soft decode: %s\n", cfg.soft_decoding ? "yes" : "no");
     fprintf(stderr, "\n");
 
-    if (dump_file) {
+    if (dump_file && use_usrp && !iq_file) {
+        g_dump_s16 = fopen(dump_file, "wb");
+        if (!g_dump_s16) {
+            perror("dump file");
+            finish_workers();
+            return 1;
+        }
+        std::string side(dump_file, strlen(dump_file) - 4);
+        if (FILE *sf = fopen((side + ".TXT").c_str(), "w")) {
+            fprintf(sf, "center_frequency=%u\nsample_rate=%u\n", tuner_freq, cfg.samp_rate);
+            fclose(sf);
+        }
+        fprintf(stderr, "Dumping int16 IQ to %s (replay: -r %s)\n", dump_file, dump_file);
+    } else if (dump_file) {
         g_dump = fopen(dump_file, "wb");
         if (!g_dump) {
             perror("dump file");
@@ -2671,6 +2735,79 @@ int main(int argc, char *argv[]) {
         hackrf_stop_rx(hdev);
         hackrf_close(hdev);
         hackrf_exit();
+#endif
+    } else if (use_usrp) {
+        // ---- Live: USRP (UHD) ----
+#ifndef HAVE_UHD
+        fprintf(stderr, "This build has no USRP support (UHD was not found at build time)\n");
+        finish_workers();
+        return 1;
+#else
+        size_t overflows = 0;
+        try {
+            // -d carries UHD device args here ("serial=...", "type=b200");
+            // empty picks the first device found
+            auto usrp = uhd::usrp::multi_usrp::make(std::string(g_dev_sel ? g_dev_sel : ""));
+            if (!usrp_subdev.empty())
+                usrp->set_rx_subdev_spec(uhd::usrp::subdev_spec_t(usrp_subdev));
+            usrp->set_rx_rate(cfg.samp_rate);
+            double got_rate = usrp->get_rx_rate();
+            if (fabs(got_rate - (double)cfg.samp_rate) > 0.5) {
+                // The demod's oversampling ratio is an integer of the rate it
+                // was told; a silently different rate decodes nothing
+                fprintf(stderr, "-U: the device cannot do %u S/s (nearest is %.3f)\n", cfg.samp_rate, got_rate);
+                finish_workers();
+                return 1;
+            }
+            // No correction knob in UHD either, so -p is folded into the tune
+            // frequency as for the HackRF - but only when given: the -3 default
+            // is an RTL-SDR crystal figure and a USRP's TCXO does not share it
+            int ppm = ppm_given ? cfg.ppm : 0;
+            usrp->set_rx_freq(uhd::tune_request_t((double)tuner_freq * (1.0 - ppm * 1e-6)));
+            usrp->set_rx_gain(usrp_gain);
+            if (!usrp_ant.empty()) usrp->set_rx_antenna(usrp_ant);
+            usrp->set_rx_bandwidth((double)cfg.samp_rate);
+            fprintf(stderr, "USRP %s configured. Gain %.1f dB, antenna %s, subdev %s, tuned %.0f Hz%s\n",
+                    usrp->get_mboard_name().c_str(), usrp->get_rx_gain(),
+                    usrp->get_rx_antenna().c_str(), usrp->get_rx_subdev_spec().to_string().c_str(),
+                    usrp->get_rx_freq(), ppm ? " (ppm folded into tune freq)" : "");
+
+            uhd::stream_args_t sargs("sc16", "sc16");
+            auto rx = usrp->get_rx_stream(sargs);
+            std::vector<int16_t> sbuf(2 * rx->get_max_num_samps());
+            uhd::rx_metadata_t md;
+            uhd::stream_cmd_t cmd(uhd::stream_cmd_t::STREAM_MODE_START_CONTINUOUS);
+            cmd.stream_now = true;
+            rx->issue_stream_cmd(cmd);
+            fprintf(stderr, "Listening...\n\n");
+
+            while (g_running) {
+                size_t n = rx->recv(sbuf.data(), sbuf.size() / 2, md, 1.0);
+                if (md.error_code == uhd::rx_metadata_t::ERROR_CODE_OVERFLOW) {
+                    // Samples were lost between host and device. The frame in
+                    // flight is gone, the stream itself carries on
+                    if (++overflows == 1)
+                        fprintf(stderr, "Warning: USRP overflow - samples lost (host too slow or USB trouble)\n");
+                } else if (md.error_code == uhd::rx_metadata_t::ERROR_CODE_TIMEOUT) {
+                    fprintf(stderr, "USRP stopped delivering samples\n");
+                    break;
+                } else if (md.error_code != uhd::rx_metadata_t::ERROR_CODE_NONE) {
+                    fprintf(stderr, "USRP receive error: %s\n", md.strerror().c_str());
+                    break;
+                }
+                if (n) broadcast_s16(sbuf.data(), 2 * n);
+            }
+            rx->issue_stream_cmd(uhd::stream_cmd_t::STREAM_MODE_STOP_CONTINUOUS);
+        } catch (const std::exception &e) {
+            // Covers "no device", a bad antenna/subdev name, and the device
+            // disappearing mid-stream
+            fprintf(stderr, "USRP error: %s\n", e.what());
+            if (g_dump_s16) fclose(g_dump_s16);
+            finish_workers();
+            return 1;
+        }
+        if (overflows) fprintf(stderr, "USRP overflows: %zu\n", overflows);
+        if (g_dump_s16) fclose(g_dump_s16);
 #endif
     } else {
         // ---- Live: RTL-SDR ----
